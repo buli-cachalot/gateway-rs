@@ -207,13 +207,20 @@ async fn metrics_json(State(state): State<ControlState>) -> impl IntoResponse {
 
 async fn get_snapshot(State(state): State<ControlState>) -> impl IntoResponse {
     let snap = state.runtime.snapshot.load_full();
+    let routes: Vec<_> = snap.routes.iter().map(|r| r.as_ref()).collect();
+    let upstreams: Vec<_> = snap.upstreams.values().map(|u| u.as_ref()).collect();
+    let policies: Vec<_> = snap
+        .rate_limit_policies
+        .values()
+        .map(|p| p.as_ref())
+        .collect();
     Json(json!({
         "instance_id": state.runtime.instance_id,
         "version": snap.version,
         "active_replicas": snap.active_replicas,
-        "routes": snap.routes,
-        "upstreams": snap.upstreams.values().collect::<Vec<_>>(),
-        "rate_limit_policies": snap.rate_limit_policies.values().collect::<Vec<_>>(),
+        "routes": routes,
+        "upstreams": upstreams,
+        "rate_limit_policies": policies,
         "api_keys_count": snap.api_keys_by_hash.len(),
         "runtime_stats": state.runtime.lb_registry.all_stats(),
     }))

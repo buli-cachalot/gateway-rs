@@ -6,10 +6,11 @@ use bytes::Bytes;
 use gateway_core::{GatewayRuntime, NodeGuard};
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -32,7 +33,7 @@ impl ProxyService {
 
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(64)
+            .pool_max_idle_per_host(256)
             .build(connector);
 
         Self { runtime, client }
@@ -66,15 +67,19 @@ impl Service<Request<Incoming>> for ProxyService {
             };
 
             let (parts, body) = req.into_parts();
-            let limited = Limited::new(body, MAX_REQUEST_BODY_BYTES);
-            let body_bytes = match limited.collect().await {
-                Ok(collected) => collected.to_bytes(),
-                Err(_) => {
-                    return Ok(json_error_response(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "payload_too_large",
-                        "Request body exceeds 4 MiB gateway limit",
-                    ));
+            let body_bytes = if body.is_end_stream() {
+                Bytes::new()
+            } else {
+                let limited = Limited::new(body, MAX_REQUEST_BODY_BYTES);
+                match limited.collect().await {
+                    Ok(collected) => collected.to_bytes(),
+                    Err(_) => {
+                        return Ok(json_error_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "payload_too_large",
+                            "Request body exceeds 4 MiB gateway limit",
+                        ));
+                    }
                 }
             };
 
@@ -118,7 +123,6 @@ impl Service<Request<Incoming>> for ProxyService {
                     Ok(resp)
                 }
                 Err(AttemptFailure::Transport(_err)) => {
-                    // Retry once on another healthy upstream node
                     let Some(retry_guard) = runtime
                         .lb_registry
                         .select_node(ctx.route.upstream_id, Some(first_node_id))
@@ -193,15 +197,18 @@ async fn execute_upstream_attempt(
     guard: NodeGuard,
     timeout: Duration,
 ) -> Result<Response<GatewayBody>, AttemptFailure> {
-    let target_addr = guard.address().trim_end_matches('/').to_string();
-    let target_url = format!("{target_addr}{forward_path_and_query}");
+    let base_url = guard.base_url();
+    let mut target_url = String::with_capacity(base_url.len() + forward_path_and_query.len());
+    target_url.push_str(base_url);
+    target_url.push_str(forward_path_and_query);
+
     let target_uri: Uri = target_url
         .parse()
         .map_err(|e| AttemptFailure::Transport(format!("invalid upstream uri: {e}")))?;
 
     let mut out_req = Request::builder()
         .method(parts.method.clone())
-        .uri(target_uri.clone());
+        .uri(target_uri);
 
     if let Some(headers) = out_req.headers_mut() {
         for (name, value) in &parts.headers {
@@ -211,20 +218,26 @@ async fn execute_upstream_attempt(
             headers.append(name, value.clone());
         }
 
-        if let Some(authority) = target_uri.authority()
-            && let Ok(host_val) = HeaderValue::from_str(authority.as_str())
+        if let Some(authority) = guard.authority()
+            && let Ok(host_val) = HeaderValue::from_str(authority)
         {
             headers.insert(http::header::HOST, host_val);
         }
 
         if parts.extensions.get::<PeerAddr>().is_some() || parts.headers.contains_key("x-forwarded-for")
         {
-            let xff = match parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-                Some(existing) if !existing.is_empty() => format!("{existing}, {client_ip}"),
-                _ => client_ip.to_string(),
-            };
-            if let Ok(val) = HeaderValue::from_str(&xff) {
-                headers.insert(HeaderName::from_static("x-forwarded-for"), val);
+            match parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+                Some(existing) if !existing.is_empty() => {
+                    let xff = format!("{existing}, {client_ip}");
+                    if let Ok(val) = HeaderValue::from_str(&xff) {
+                        headers.insert(HeaderName::from_static("x-forwarded-for"), val);
+                    }
+                }
+                _ => {
+                    if let Ok(val) = HeaderValue::from_str(client_ip) {
+                        headers.insert(HeaderName::from_static("x-forwarded-for"), val);
+                    }
+                }
             }
         }
     }
@@ -249,9 +262,7 @@ async fn execute_upstream_attempt(
                     .insert(HeaderName::from_static("x-upstream-node"), val);
             }
 
-            let boxed = resp_body
-                .map_err(|e| Box::new(e) as BoxError)
-                .boxed();
+            let boxed = resp_body.map_err(|e| Box::new(e) as BoxError).boxed();
             Ok(Response::from_parts(resp_parts, boxed))
         }
         Ok(Err(err)) => {
@@ -267,12 +278,12 @@ async fn execute_upstream_attempt(
     }
 }
 
-pub fn build_forward_path_and_query(
-    orig_path: &str,
+pub fn build_forward_path_and_query<'a>(
+    orig_path: &'a str,
     orig_query: Option<&str>,
     route_prefix: &str,
     strip_prefix: bool,
-) -> String {
+) -> Cow<'a, str> {
     let path = if strip_prefix {
         let norm = route_prefix.trim_end_matches('/');
         if norm.is_empty() {
@@ -287,14 +298,15 @@ pub fn build_forward_path_and_query(
     };
 
     match orig_query {
-        Some(q) if !q.is_empty() => format!("{path}?{q}"),
-        _ => path.to_string(),
+        Some(q) if !q.is_empty() => Cow::Owned(format!("{path}?{q}")),
+        _ => Cow::Borrowed(path),
     }
 }
 
+#[inline]
 fn is_hop_by_hop(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name,
         "connection"
             | "keep-alive"
             | "proxy-authenticate"
@@ -306,15 +318,16 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+#[inline]
 fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
-    let to_remove: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| is_hop_by_hop(k.as_str()))
-        .cloned()
-        .collect();
-    for key in to_remove {
-        headers.remove(key);
-    }
+    headers.remove(http::header::CONNECTION);
+    headers.remove("keep-alive");
+    headers.remove(http::header::PROXY_AUTHENTICATE);
+    headers.remove(http::header::PROXY_AUTHORIZATION);
+    headers.remove(http::header::TE);
+    headers.remove(http::header::TRAILER);
+    headers.remove(http::header::TRANSFER_ENCODING);
+    headers.remove(http::header::UPGRADE);
 }
 
 #[cfg(test)]
@@ -324,15 +337,17 @@ mod tests {
     #[test]
     fn strip_prefix_builds_expected_upstream_path() {
         assert_eq!(
-            build_forward_path_and_query("/api/v1/demo/items", Some("a=1"), "/api/v1/demo", true),
+            build_forward_path_and_query("/api/v1/demo/items", Some("a=1"), "/api/v1/demo", true)
+                .as_ref(),
             "/items?a=1"
         );
         assert_eq!(
-            build_forward_path_and_query("/api/v1/demo", None, "/api/v1/demo", true),
+            build_forward_path_and_query("/api/v1/demo", None, "/api/v1/demo", true).as_ref(),
             "/"
         );
         assert_eq!(
-            build_forward_path_and_query("/api/v1/demo/items", None, "/api/v1/demo", false),
+            build_forward_path_and_query("/api/v1/demo/items", None, "/api/v1/demo", false)
+                .as_ref(),
             "/api/v1/demo/items"
         );
     }

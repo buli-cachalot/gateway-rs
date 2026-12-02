@@ -10,6 +10,8 @@ use uuid::Uuid;
 pub struct NodeRuntimeState {
     pub node_id: Uuid,
     pub address: String,
+    pub base_url: String,
+    pub authority: Option<String>,
     pub weight: AtomicU32,
     pub enabled: AtomicBool,
     pub healthy: AtomicBool,
@@ -21,11 +23,28 @@ pub struct NodeRuntimeState {
     pub total_errors: AtomicU64,
 }
 
+fn extract_authority(addr: &str) -> Option<String> {
+    let without_scheme = addr
+        .strip_prefix("http://")
+        .or_else(|| addr.strip_prefix("https://"))
+        .unwrap_or(addr);
+    let auth = without_scheme.split('/').next()?.trim();
+    if auth.is_empty() {
+        None
+    } else {
+        Some(auth.to_string())
+    }
+}
+
 impl NodeRuntimeState {
     pub fn from_node(node: &UpstreamNode) -> Self {
+        let base_url = node.address.trim_end_matches('/').to_string();
+        let authority = extract_authority(&base_url);
         Self {
             node_id: node.id,
             address: node.address.clone(),
+            base_url,
+            authority,
             weight: AtomicU32::new(node.weight.max(1)),
             enabled: AtomicBool::new(node.enabled),
             healthy: AtomicBool::new(true),
@@ -117,6 +136,14 @@ impl NodeGuard {
         &self.state.address
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.state.base_url
+    }
+
+    pub fn authority(&self) -> Option<&str> {
+        self.state.authority.as_deref()
+    }
+
     pub fn finish(mut self, latency_us: u64, is_error: bool) {
         self.finished = true;
         self.state.active_connections.fetch_sub(1, Ordering::AcqRel);
@@ -139,7 +166,8 @@ impl Drop for NodeGuard {
 pub trait LoadBalancingStrategy: Send + Sync {
     fn select(
         &self,
-        candidates: &[Arc<NodeRuntimeState>],
+        nodes: &[Arc<NodeRuntimeState>],
+        exclude_node: Option<Uuid>,
         counter: &AtomicUsize,
     ) -> Option<Arc<NodeRuntimeState>>;
 }
@@ -150,28 +178,30 @@ pub struct WeightedRoundRobin;
 impl LoadBalancingStrategy for WeightedRoundRobin {
     fn select(
         &self,
-        candidates: &[Arc<NodeRuntimeState>],
+        nodes: &[Arc<NodeRuntimeState>],
+        exclude_node: Option<Uuid>,
         counter: &AtomicUsize,
     ) -> Option<Arc<NodeRuntimeState>> {
-        if candidates.is_empty() {
-            return None;
-        }
-        let total_weight: usize = candidates
+        let total_weight: usize = nodes
             .iter()
+            .filter(|n| n.is_available() && Some(n.node_id) != exclude_node)
             .map(|n| n.weight.load(Ordering::Acquire).max(1) as usize)
             .sum();
         if total_weight == 0 {
-            return candidates.first().cloned();
+            return None;
         }
         let slot = counter.fetch_add(1, Ordering::Relaxed) % total_weight;
         let mut acc = 0usize;
-        for node in candidates {
+        for node in nodes {
+            if !node.is_available() || Some(node.node_id) == exclude_node {
+                continue;
+            }
             acc += node.weight.load(Ordering::Acquire).max(1) as usize;
             if slot < acc {
                 return Some(node.clone());
             }
         }
-        candidates.last().cloned()
+        None
     }
 }
 
@@ -181,27 +211,31 @@ pub struct LeastConnections;
 impl LoadBalancingStrategy for LeastConnections {
     fn select(
         &self,
-        candidates: &[Arc<NodeRuntimeState>],
+        nodes: &[Arc<NodeRuntimeState>],
+        exclude_node: Option<Uuid>,
         counter: &AtomicUsize,
     ) -> Option<Arc<NodeRuntimeState>> {
-        if candidates.is_empty() {
+        if nodes.is_empty() {
             return None;
         }
-        let start = counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
-        let mut best_idx = start;
+        let start = counter.fetch_add(1, Ordering::Relaxed) % nodes.len();
+        let mut best_idx: Option<usize> = None;
         let mut best_score = f64::INFINITY;
-        for offset in 0..candidates.len() {
-            let idx = (start + offset) % candidates.len();
-            let node = &candidates[idx];
+        for offset in 0..nodes.len() {
+            let idx = (start + offset) % nodes.len();
+            let node = &nodes[idx];
+            if !node.is_available() || Some(node.node_id) == exclude_node {
+                continue;
+            }
             let conns = node.active_connections.load(Ordering::Acquire) as f64;
             let weight = node.weight.load(Ordering::Acquire).max(1) as f64;
             let score = (conns + 1.0) / weight;
             if score < best_score {
                 best_score = score;
-                best_idx = idx;
+                best_idx = Some(idx);
             }
         }
-        Some(candidates[best_idx].clone())
+        best_idx.map(|i| nodes[i].clone())
     }
 }
 
@@ -211,28 +245,32 @@ pub struct AdaptiveEwma;
 impl LoadBalancingStrategy for AdaptiveEwma {
     fn select(
         &self,
-        candidates: &[Arc<NodeRuntimeState>],
+        nodes: &[Arc<NodeRuntimeState>],
+        exclude_node: Option<Uuid>,
         counter: &AtomicUsize,
     ) -> Option<Arc<NodeRuntimeState>> {
-        if candidates.is_empty() {
+        if nodes.is_empty() {
             return None;
         }
-        let start = counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
-        let mut best_idx = start;
+        let start = counter.fetch_add(1, Ordering::Relaxed) % nodes.len();
+        let mut best_idx: Option<usize> = None;
         let mut best_score = f64::INFINITY;
-        for offset in 0..candidates.len() {
-            let idx = (start + offset) % candidates.len();
-            let node = &candidates[idx];
+        for offset in 0..nodes.len() {
+            let idx = (start + offset) % nodes.len();
+            let node = &nodes[idx];
+            if !node.is_available() || Some(node.node_id) == exclude_node {
+                continue;
+            }
             let conns = node.active_connections.load(Ordering::Acquire) as f64;
             let ewma = node.ewma_latency_us.load(Ordering::Acquire).max(100) as f64;
             let weight = node.weight.load(Ordering::Acquire).max(1) as f64;
             let score = ((conns + 1.0) * ewma) / weight;
             if score < best_score {
                 best_score = score;
-                best_idx = idx;
+                best_idx = Some(idx);
             }
         }
-        Some(candidates[best_idx].clone())
+        best_idx.map(|i| nodes[i].clone())
     }
 }
 
@@ -285,15 +323,8 @@ impl UpstreamPool {
     }
 
     fn select_node(&self, exclude_node: Option<Uuid>) -> Option<NodeGuard> {
-        let candidates: Vec<Arc<NodeRuntimeState>> = self
-            .nodes
-            .iter()
-            .filter(|n| n.is_available() && Some(n.node_id) != exclude_node)
-            .cloned()
-            .collect();
-
         self.strategy
-            .select(&candidates, &self.counter)
+            .select(&self.nodes, exclude_node, &self.counter)
             .map(NodeGuard::acquire)
     }
 

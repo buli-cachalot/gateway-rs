@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use gateway_core::{
     ApiKeyRecord, GatewayRuntime, RateLimitBackend, RateLimitDecision, RateLimitKeyBy,
-    RateLimitPolicy, Route, Upstream, hash_api_key,
+    RateLimitPolicy, Route, hash_api_key,
 };
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -28,14 +28,13 @@ pub struct PeerAddr(pub SocketAddr);
 pub struct ActiveReplicas(pub u32);
 
 #[derive(Debug, Clone)]
-pub struct MatchedRouteLabel(pub Arc<OnceLock<String>>);
+pub struct MatchedRouteLabel(pub Arc<OnceLock<Arc<Route>>>);
 
 #[derive(Debug, Clone)]
 pub struct MatchedRequestContext {
-    pub route: Route,
-    pub upstream: Upstream,
-    pub api_key: Option<ApiKeyRecord>,
-    pub rate_limit_policy: Option<RateLimitPolicy>,
+    pub route: Arc<Route>,
+    pub api_key: Option<Arc<ApiKeyRecord>>,
+    pub rate_limit_policy: Option<Arc<RateLimitPolicy>>,
 }
 
 pub fn full_body(bytes: impl Into<Bytes>) -> GatewayBody {
@@ -90,11 +89,16 @@ pub fn extract_client_ip(req: &Request<hyper::body::Incoming>) -> String {
 #[derive(Clone)]
 pub struct ObservabilityLayer {
     runtime: Arc<GatewayRuntime>,
+    instance_id_header: Option<HeaderValue>,
 }
 
 impl ObservabilityLayer {
     pub fn new(runtime: Arc<GatewayRuntime>) -> Self {
-        Self { runtime }
+        let instance_id_header = HeaderValue::from_str(&runtime.instance_id).ok();
+        Self {
+            runtime,
+            instance_id_header,
+        }
     }
 }
 
@@ -105,6 +109,7 @@ impl<S> Layer<S> for ObservabilityLayer {
         ObservabilityService {
             inner,
             runtime: self.runtime.clone(),
+            instance_id_header: self.instance_id_header.clone(),
         }
     }
 }
@@ -113,6 +118,7 @@ impl<S> Layer<S> for ObservabilityLayer {
 pub struct ObservabilityService<S> {
     inner: S,
     runtime: Arc<GatewayRuntime>,
+    instance_id_header: Option<HeaderValue>,
 }
 
 impl<S> Service<Request<hyper::body::Incoming>> for ObservabilityService<S>
@@ -133,27 +139,27 @@ where
 
     fn call(&mut self, mut req: Request<hyper::body::Incoming>) -> Self::Future {
         let started = Instant::now();
-        let method = req.method().clone();
-        let path = req.uri().path().to_string();
+        let info_enabled = tracing::enabled!(tracing::Level::INFO);
+        let log_meta = info_enabled.then(|| (req.method().clone(), req.uri().path().to_string()));
 
-        let req_id = req
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        if let Ok(val) = HeaderValue::from_str(&req_id) {
-            req.headers_mut()
-                .insert(HeaderName::from_static("x-request-id"), val);
-        }
+        let req_id_header = match req.headers().get("x-request-id") {
+            Some(existing) if !existing.as_bytes().is_empty() => existing.clone(),
+            _ => {
+                let mut buf = Uuid::encode_buffer();
+                let s = Uuid::new_v4().hyphenated().encode_lower(&mut buf);
+                let val = HeaderValue::from_str(s).expect("valid uuid header");
+                req.headers_mut()
+                    .insert(HeaderName::from_static("x-request-id"), val.clone());
+                val
+            }
+        };
 
         let route_label = Arc::new(OnceLock::new());
         req.extensions_mut()
             .insert(MatchedRouteLabel(route_label.clone()));
 
         let runtime = self.runtime.clone();
+        let instance_id_header = self.instance_id_header.clone();
         let fut = self.inner.call(req);
 
         Box::pin(async move {
@@ -161,29 +167,29 @@ where
             let duration_us = started.elapsed().as_micros() as u64;
             let status = resp.status().as_u16();
 
-            if let Ok(val) = HeaderValue::from_str(&req_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), req_id_header.clone());
+            if let Some(inst) = instance_id_header {
                 resp.headers_mut()
-                    .insert(HeaderName::from_static("x-request-id"), val);
-            }
-            if let Ok(val) = HeaderValue::from_str(&runtime.instance_id) {
-                resp.headers_mut()
-                    .insert(HeaderName::from_static("x-gateway-instance"), val);
+                    .insert(HeaderName::from_static("x-gateway-instance"), inst);
             }
 
-            let route_name = route_label.get().map(String::as_str);
+            let route_name = route_label.get().map(|r| r.name.as_str());
             runtime
                 .metrics
                 .record_request(route_name, status, duration_us);
 
-            tracing::info!(
-                request_id = %req_id,
-                method = %method,
-                path = %path,
-                route = route_name.unwrap_or("unmatched"),
-                status = status,
-                latency_us = duration_us,
-                "gateway request completed"
-            );
+            if let Some((method, path)) = log_meta {
+                tracing::info!(
+                    request_id = req_id_header.to_str().unwrap_or(""),
+                    method = %method,
+                    path = %path,
+                    route = route_name.unwrap_or("unmatched"),
+                    status = status,
+                    latency_us = duration_us,
+                    "gateway request completed"
+                );
+            }
 
             Ok(resp)
         })
@@ -239,10 +245,10 @@ where
     }
 
     fn call(&mut self, mut req: Request<hyper::body::Incoming>) -> Self::Future {
-        let snapshot = self.runtime.snapshot.load_full();
-        let path = req.uri().path().to_string();
+        let snapshot = self.runtime.snapshot.load();
+        let path = req.uri().path();
 
-        let Some(route) = snapshot.match_route(&path).cloned() else {
+        let Some(route) = snapshot.match_route(path).cloned() else {
             return Box::pin(async {
                 Ok(json_error_response(
                     StatusCode::NOT_FOUND,
@@ -253,10 +259,10 @@ where
         };
 
         if let Some(label) = req.extensions().get::<MatchedRouteLabel>() {
-            let _ = label.0.set(route.name.clone());
+            let _ = label.0.set(route.clone());
         }
 
-        let Some(upstream_bundle) = snapshot.upstreams.get(&route.upstream_id) else {
+        if !snapshot.upstreams.contains_key(&route.upstream_id) {
             return Box::pin(async {
                 Ok(json_error_response(
                     StatusCode::BAD_GATEWAY,
@@ -264,8 +270,7 @@ where
                     "Target upstream pool is missing from configuration",
                 ))
             });
-        };
-        let upstream = upstream_bundle.upstream.clone();
+        }
 
         let provided_key = req
             .headers()
@@ -295,14 +300,15 @@ where
             .or(route.rate_limit_policy_id)
             .and_then(|pid| snapshot.rate_limit_policies.get(&pid).cloned());
 
+        let active_replicas = snapshot.active_replicas;
+        drop(snapshot);
+
         req.extensions_mut().insert(MatchedRequestContext {
             route,
-            upstream,
             api_key,
             rate_limit_policy,
         });
-        req.extensions_mut()
-            .insert(ActiveReplicas(snapshot.active_replicas));
+        req.extensions_mut().insert(ActiveReplicas(active_replicas));
 
         let fut = self.inner.call(req);
         Box::pin(fut)
@@ -379,20 +385,31 @@ where
             return Box::pin(fut);
         };
 
-        let key = match policy.key_by {
-            RateLimitKeyBy::Ip => extract_client_ip(&req),
-            RateLimitKeyBy::ApiKey => ctx
-                .api_key
-                .as_ref()
-                .map(|k| k.key_hash.clone())
-                .unwrap_or_else(|| extract_client_ip(&req)),
-            RateLimitKeyBy::Global => "global".to_string(),
+        let decision = match policy.key_by {
+            RateLimitKeyBy::Ip => {
+                let key = extract_client_ip(&req);
+                self.runtime
+                    .rate_limiter
+                    .check(&policy, &key, active_replicas)
+            }
+            RateLimitKeyBy::ApiKey => {
+                if let Some(ref k) = ctx.api_key {
+                    self.runtime
+                        .rate_limiter
+                        .check(&policy, &k.key_hash, active_replicas)
+                } else {
+                    let key = extract_client_ip(&req);
+                    self.runtime
+                        .rate_limiter
+                        .check(&policy, &key, active_replicas)
+                }
+            }
+            RateLimitKeyBy::Global => {
+                self.runtime
+                    .rate_limiter
+                    .check(&policy, "global", active_replicas)
+            }
         };
-
-        let decision = self
-            .runtime
-            .rate_limiter
-            .check(&policy, &key, active_replicas);
 
         match decision {
             RateLimitDecision::Denied {

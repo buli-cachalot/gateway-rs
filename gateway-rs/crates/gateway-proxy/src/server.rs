@@ -58,7 +58,8 @@ pub async fn serve_data_plane_listener(
                         }
                     });
 
-                    let builder = ServerBuilder::new(TokioExecutor::new());
+                    let mut builder = ServerBuilder::new(TokioExecutor::new());
+                    builder.http1().pipeline_flush(true);
                     let conn = builder.serve_connection(io, hyper_svc);
                     tokio::pin!(conn);
 

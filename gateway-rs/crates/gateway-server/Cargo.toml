@@ -8,6 +8,7 @@ anyhow.workspace = true
 gateway-control = { path = "../gateway-control" }
 gateway-core = { path = "../gateway-core" }
 gateway-proxy = { path = "../gateway-proxy" }
+mimalloc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

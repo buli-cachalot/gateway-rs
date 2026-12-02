@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -174,10 +175,10 @@ pub struct ApiKeyRecord {
 pub struct GatewayConfigSnapshot {
     pub version: u64,
     pub active_replicas: u32,
-    pub routes: Vec<Route>,
-    pub upstreams: HashMap<Uuid, UpstreamBundle>,
-    pub rate_limit_policies: HashMap<Uuid, RateLimitPolicy>,
-    pub api_keys_by_hash: HashMap<String, ApiKeyRecord>,
+    pub routes: Vec<Arc<Route>>,
+    pub upstreams: HashMap<Uuid, Arc<UpstreamBundle>>,
+    pub rate_limit_policies: HashMap<Uuid, Arc<RateLimitPolicy>>,
+    pub api_keys_by_hash: HashMap<String, Arc<ApiKeyRecord>>,
 }
 
 impl GatewayConfigSnapshot {
@@ -192,6 +193,7 @@ impl GatewayConfigSnapshot {
     ) -> Self {
         routes.retain(|r| r.enabled);
         routes.sort_by_key(|r| (Reverse(r.priority), Reverse(r.path_prefix.len())));
+        let routes = routes.into_iter().map(Arc::new).collect();
 
         let mut nodes_by_upstream: HashMap<Uuid, Vec<UpstreamNode>> = HashMap::new();
         for node in nodes {
@@ -208,20 +210,20 @@ impl GatewayConfigSnapshot {
                 let upstream_nodes = nodes_by_upstream.remove(&id).unwrap_or_default();
                 (
                     id,
-                    UpstreamBundle {
+                    Arc::new(UpstreamBundle {
                         upstream,
                         nodes: upstream_nodes,
-                    },
+                    }),
                 )
             })
             .collect();
 
-        let policies_map = policies.into_iter().map(|p| (p.id, p)).collect();
+        let policies_map = policies.into_iter().map(|p| (p.id, Arc::new(p))).collect();
 
         let keys_map = api_keys
             .into_iter()
             .filter(|k| k.enabled)
-            .map(|k| (k.key_hash.clone(), k))
+            .map(|k| (k.key_hash.clone(), Arc::new(k)))
             .collect();
 
         Self {
@@ -234,7 +236,7 @@ impl GatewayConfigSnapshot {
         }
     }
 
-    pub fn match_route(&self, path: &str) -> Option<&Route> {
+    pub fn match_route(&self, path: &str) -> Option<&Arc<Route>> {
         self.routes
             .iter()
             .find(|route| prefix_matches(&route.path_prefix, path))

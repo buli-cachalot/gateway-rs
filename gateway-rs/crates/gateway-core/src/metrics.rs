@@ -8,14 +8,16 @@ pub const LATENCY_BUCKETS_SECS: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
 ];
 
+const MAX_STATUS_CODES: usize = 600;
+
 pub struct GatewayMetrics {
     pub total_requests: AtomicU64,
     pub rate_limited_requests: AtomicU64,
     pub upstream_errors: AtomicU64,
     pub latency_count: AtomicU64,
     pub latency_sum_us: AtomicU64,
-    latency_buckets: Vec<AtomicU64>,
-    requests_by_status: DashMap<u16, AtomicU64>,
+    latency_buckets: Box<[AtomicU64]>,
+    status_counts: Box<[AtomicU64]>,
     requests_by_route: DashMap<String, AtomicU64>,
 }
 
@@ -30,7 +32,13 @@ impl GatewayMetrics {
         let latency_buckets = LATENCY_BUCKETS_SECS
             .iter()
             .map(|_| AtomicU64::new(0))
-            .collect();
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let status_counts = (0..MAX_STATUS_CODES)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
         Self {
             total_requests: AtomicU64::new(0),
             rate_limited_requests: AtomicU64::new(0),
@@ -38,7 +46,7 @@ impl GatewayMetrics {
             latency_count: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),
             latency_buckets,
-            requests_by_status: DashMap::new(),
+            status_counts,
             requests_by_route: DashMap::new(),
         }
     }
@@ -55,13 +63,8 @@ impl GatewayMetrics {
             }
         }
 
-        if let Some(entry) = self.requests_by_status.get(&status) {
-            entry.value().fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.requests_by_status
-                .entry(status)
-                .or_insert_with(|| AtomicU64::new(0))
-                .fetch_add(1, Ordering::Relaxed);
+        if let Some(slot) = self.status_counts.get(status as usize) {
+            slot.fetch_add(1, Ordering::Relaxed);
         }
 
         let route_label = route_name.unwrap_or("unmatched");
@@ -109,10 +112,11 @@ impl GatewayMetrics {
 
         let _ = writeln!(out, "# HELP gateway_requests_by_status_total Requests grouped by HTTP status code.");
         let _ = writeln!(out, "# TYPE gateway_requests_by_status_total counter");
-        for entry in &self.requests_by_status {
-            let status = *entry.key();
-            let val = entry.value().load(Ordering::Relaxed);
-            let _ = writeln!(out, "gateway_requests_by_status_total{{status=\"{status}\"}} {val}");
+        for (status, counter) in self.status_counts.iter().enumerate() {
+            let val = counter.load(Ordering::Relaxed);
+            if val > 0 {
+                let _ = writeln!(out, "gateway_requests_by_status_total{{status=\"{status}\"}} {val}");
+            }
         }
 
         let _ = writeln!(out, "# HELP gateway_requests_by_route_total Requests grouped by route name.");
@@ -166,11 +170,13 @@ impl GatewayMetrics {
     }
 
     pub fn render_json(&self, lb: &LoadBalancerRegistry, active_replicas: u32) -> Value {
-        let by_status: serde_json::Map<String, Value> = self
-            .requests_by_status
-            .iter()
-            .map(|e| (e.key().to_string(), json!(e.value().load(Ordering::Relaxed))))
-            .collect();
+        let mut by_status = serde_json::Map::new();
+        for (status, counter) in self.status_counts.iter().enumerate() {
+            let val = counter.load(Ordering::Relaxed);
+            if val > 0 {
+                by_status.insert(status.to_string(), json!(val));
+            }
+        }
         let by_route: serde_json::Map<String, Value> = self
             .requests_by_route
             .iter()

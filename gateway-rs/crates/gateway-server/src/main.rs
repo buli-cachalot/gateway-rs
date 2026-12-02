@@ -1,5 +1,8 @@
 use gateway_control::api::ControlState;
 use gateway_control::{ConfigSyncManager, PgConfigRepository, serve_control_plane};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use gateway_core::{GatewayConfigSnapshot, GatewayRuntime};
 use gateway_proxy::{serve_data_plane, spawn_health_checker};
 use std::net::SocketAddr;
