@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gateway-db-secret
+  namespace: api-gateway
+type: Opaque
+stringData:
+  POSTGRES_USER: gateway
+  POSTGRES_PASSWORD: gateway
+  POSTGRES_DB: gateway
+  DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  namespace: api-gateway
+data:
+  DATA_PLANE_ADDR: "0.0.0.0:8080"
+  CONTROL_PLANE_ADDR: "0.0.0.0:8081"
+  SEED_DEMO_DATA: "true"
+  DEMO_UPSTREAM_NODES: "http://mock-service-0.mock-service:9000,http://mock-service-1.mock-service:9000,http://mock-service-2.mock-service:9000"
+  LOG_FORMAT: "json"
+  RUST_LOG: "info"

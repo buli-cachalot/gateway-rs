@@ -1,0 +1,73 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-service
+  namespace: api-gateway
+  labels:
+    app: mock-service
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: 9000
+      targetPort: 9000
+  selector:
+    app: mock-service
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mock-service
+  namespace: api-gateway
+spec:
+  serviceName: mock-service
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: mock-service
+  template:
+    metadata:
+      labels:
+        app: mock-service
+    spec:
+      containers:
+        - name: mock-service
+          image: acsa-mock-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9000
+              name: http
+          env:
+            - name: PORT
+              value: "9000"
+            - name: SERVICE_NAME
+              value: "orders-service"
+            - name: INITIAL_DELAY_MS
+              value: "0"
+            - name: RUST_LOG
+              value: "info"
+            - name: INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
